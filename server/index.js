@@ -6,20 +6,34 @@ import cors from "cors";
 
 const app = express();
 app.use(cors());
-const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
 
-const rooms = new Map();
+// ✅ Health route for Fly checks & sanity tests
+app.get("/", (_req, res) => {
+  res.send("History Racer server is up");
+});
+
+const server = http.createServer(app);
+
+// ✅ Lock CORS to your client in prod (fallback to * for local/dev)
+const allowedOrigin = process.env.CLIENT_ORIGIN || "*";
+const io = new Server(server, {
+  cors: { origin: allowedOrigin, methods: ["GET", "POST"] },
+});
+
+// ---- In-memory game state (MVP) ----
+const rooms = new Map(); // roomId -> { id, players, state, qIndex, questions, answers, started, startTimer }
 
 function makeRoom() {
   const id = Math.random().toString(36).slice(2, 7);
   rooms.set(id, {
     id,
-    players: new Map(),
-    state: "lobby",
+    players: new Map(), // socketId -> { name, score }
+    state: "lobby", // 'lobby' | 'question' | 'reveal' | 'finished'
     qIndex: 0,
     questions: [],
-    answers: new Map(),
+    answers: new Map(), // socketId -> { choice, ts }
+    started: false,
+    startTimer: null,
   });
   return id;
 }
@@ -76,35 +90,74 @@ function endQuestion(room) {
   for (const [sid, ans] of room.answers.entries()) {
     results.push({ sid, correct: ans.choice === q.correct_index, ts: ans.ts });
   }
+  // Sort: correct first, then fastest
   results.sort((a, b) => b.correct - a.correct || a.ts - b.ts);
+
+  // Award points to correct answers: 6,5,4,... minimum 1
   let award = 6;
   for (const r of results) {
     if (!r.correct) continue;
     const p = room.players.get(r.sid);
     if (p) p.score += Math.max(1, award--);
   }
+
   io.to(room.id).emit("reveal", {
     correctIndex: q.correct_index,
     leaderboard: [...room.players.values()].sort((a, b) => b.score - a.score),
   });
+
   room.qIndex++;
-  if (room.qIndex < room.questions.length)
+  if (room.qIndex < room.questions.length) {
     setTimeout(() => startQuestion(room), 2000);
-  else {
+  } else {
+    // ✅ Game over — reset room so a new batch can play again
     room.state = "finished";
     io.to(room.id).emit("game_over", {
       leaderboard: [...room.players.values()].sort((a, b) => b.score - a.score),
     });
+
+    // Reset for the next game
+    room.started = false;
+    room.qIndex = 0;
+    room.questions = [];
+    room.answers.clear();
+
+    // (Optional) If all players left, clean up the room
+    if (room.players.size === 0) rooms.delete(room.id);
   }
 }
 
-const PORT = process.env.PORT || 8080;
+function maybeAutoStart(room) {
+  // Start when enough players or after a short lobby wait
+  if (room.started || room.state !== "lobby") return;
 
-const startServer = () =>
-  server.listen(PORT, () => console.log(`Server on http://localhost:${PORT}`));
+  // Auto-start after 10s if not already started
+  if (!room.startTimer) {
+    room.startTimer = setTimeout(() => {
+      if (room.state === "lobby" && room.players.size > 0 && !room.started) {
+        room.started = true;
+        room.questions = pickQuestions(5);
+        startQuestion(room);
+      }
+      room.startTimer = null;
+    }, 10000);
+  }
+
+  // Or start immediately if we hit a threshold
+  if (room.players.size >= 4) {
+    if (room.startTimer) {
+      clearTimeout(room.startTimer);
+      room.startTimer = null;
+    }
+    room.started = true;
+    room.questions = pickQuestions(5);
+    startQuestion(room);
+  }
+}
 
 io.on("connection", (socket) => {
   socket.on("quick_play", ({ name }) => {
+    // Find an existing lobby or create a new one
     let targetId;
     for (const [id, r] of rooms) {
       if (r.state === "lobby" && r.players.size < 6) {
@@ -113,27 +166,26 @@ io.on("connection", (socket) => {
       }
     }
     if (!targetId) targetId = makeRoom();
+
     const room = rooms.get(targetId);
     socket.join(targetId);
-    room.players.set(socket.id, {
-      name: (name || "Guest").slice(0, 16),
-      score: 0,
-    });
+
+    // Add player
+    const playerName = (name || "Guest").slice(0, 16);
+    room.players.set(socket.id, { name: playerName, score: 0 });
+
+    // Notify lobby
     io.to(targetId).emit("lobby_update", {
       players: [...room.players.values()],
     });
 
-    if (!room.started) {
-      room.started = true;
-      setTimeout(() => {
-        room.questions = pickQuestions(5);
-        startQuestion(room);
-      }, 4000);
-    }
+    // Maybe start the game (fresh lobby or after a finished round)
+    maybeAutoStart(room);
 
+    // Receive an answer (only once per question)
     socket.on("answer", ({ index, choice }) => {
-      if (!rooms.has(targetId)) return;
       const rm = rooms.get(targetId);
+      if (!rm) return;
       if (rm.state !== "question" || index !== rm.qIndex) return;
       if (rm.answers.has(socket.id)) return;
       rm.answers.set(socket.id, { choice, ts: Date.now() });
@@ -146,9 +198,23 @@ io.on("connection", (socket) => {
       io.to(targetId).emit("lobby_update", {
         players: [...r.players.values()],
       });
-      if (!r.players.size) rooms.delete(targetId);
+
+      // Clean up empty rooms
+      if (r.players.size === 0) {
+        if (r.startTimer) {
+          clearTimeout(r.startTimer);
+          r.startTimer = null;
+        }
+        rooms.delete(targetId);
+      }
     });
   });
 });
 
-startServer();
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => {
+  console.log(`Server on http://localhost:${PORT}`);
+  if (allowedOrigin !== "*") {
+    console.log(`CORS origin: ${allowedOrigin}`);
+  }
+});
